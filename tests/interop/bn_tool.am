@@ -1,0 +1,73 @@
+// tests/interop/bn_tool.am — the package's side of tests/interop.sh.
+//   bn_tool client PORT   the client against a BACpypes3 device (999)
+//   bn_tool server PORT   the simulator (1234), for BACpypes3's client ;
+//                         checks the values it wrote
+
+namespace BACnetInterop
+
+import Amalgame.BACnet
+import Amalgame.String
+import Amalgame.Console
+
+@c {
+    #include <time.h>
+}
+
+public class Program {
+    public static void Check(bool ok, string what) {
+        if (ok) { Console.WriteLine("[PASS] " + what) }
+        else    { Console.WriteLine("[FAIL] " + what) }
+    }
+
+    public static bool Near(a: float, b: float) {
+        let d: float = a - b
+        return d < 0.001 && d > -0.001
+    }
+
+    public static void Client(port: int) {
+        let h: int = BACnet.Connect("127.0.0.1", port, -1, 1500)
+        Program.Check(BACnet.Device(h) == 999, "Who-Is to BACpypes3's device, I-Am of device " + String.FromInt(BACnet.Device(h)) + " " + BACnet.LastError(h))
+        let n: int = BACnet.ReadMany(h, "0:1,1:1,2:1,3:1,4:1,19:1,0:77")
+        Program.Check(n == 7 && Program.Near(BACnet.Value(h, 0), 12.5) && Program.Near(BACnet.Value(h, 1), 20.0) && Program.Near(BACnet.Value(h, 2), 21.0)
+            && BACnet.Value(h, 3) == 1.0 && BACnet.Value(h, 4) == 0.0 && BACnet.Value(h, 5) == 2.0, "ReadPropertyMultiple : REAL, ENUMERATED, Unsigned " + BACnet.LastError(h))
+        Program.Check(BACnet.Status(h, 6) == 2, "an unknown object in the same request : its own status (" + BACnet.ItemError(h, 6) + ")")
+        Program.Check(BACnet.Write(h, 1, 1, 85, 65.0, "real", 8) == 1 && BACnet.ReadMany(h, "1:1") == 1 && Program.Near(BACnet.Value(h, 0), 65.0), "writes REAL to analog-output 1 at priority 8, read back " + BACnet.LastError(h))
+        Program.Check(BACnet.Write(h, 1, 1, 85, 0.0, "null", 8) == 1 && BACnet.ReadMany(h, "1:1") == 1 && Program.Near(BACnet.Value(h, 0), 20.0), "relinquishes priority 8 : the relinquish default comes back " + BACnet.LastError(h))
+        Program.Check(BACnet.Write(h, 4, 1, 85, 1.0, "enumerated", 8) == 1 && BACnet.ReadMany(h, "4:1") == 1 && BACnet.Value(h, 0) == 1.0, "binary output on, read back " + BACnet.LastError(h))
+        let w: int = BACnet.Write(h, 0, 77, 85, 5.0, "real", 8)
+        let e: string = BACnet.LastError(h)
+        Program.Check(w == -2 && String.Contains(e, "unknown-object"), "write to an object the device does not have, refused : " + e)
+        let js: string = BACnet.Browse(h)
+        Program.Check(String.Contains(js, "\"device\":999") && String.Contains(js, "Temperature exterieure") && String.Contains(js, "\"units\":62"), "object list of BACpypes3's device : " + String.Substring(js, 0, 110))
+        BACnet.Close(h)
+    }
+
+    public static void Server(port: int) {
+        Program.Check(BACnet.ServerStart("127.0.0.1", port, 1234, "Centrale CTA"), "simulator listens " + BACnet.ServerLastError())
+        BACnet.ServerAdd(0, 1, "Temperature soufflage", 62, 18.5)
+        BACnet.ServerAdd(0, 2, "Humidite reprise", 98, 45.0)
+        BACnet.ServerAdd(1, 1, "Vanne batterie chaude", 98, 30.0)
+        BACnet.ServerAdd(2, 1, "Consigne soufflage", 62, 19.0)
+        BACnet.ServerAdd(3, 1, "Defaut ventilateur", 0, 0.0)
+        BACnet.ServerAdd(4, 1, "Marche ventilateur", 0, 1.0)
+        BACnet.ServerAdd(19, 1, "Mode", 0, 2.0)
+        Console.WriteLine("ready")
+        // BACpypes3 writes : binary-output 1 inactive, multi-state-value 1 = 3 (priority 8).
+        var ok: bool = false
+        for t in 0..300 {
+            if (BACnet.ServerGet(4, 1) == 0.0 && BACnet.ServerGet(19, 1) == 3.0) { ok = true }
+            if (ok) { break }
+            @c { struct timespec ts = {0, 50000000}; nanosleep(&ts, 0); }
+        }
+        Program.Check(ok && BACnet.ServerPriority(19, 1) == 8, "the simulator holds BACpypes3's writes : binary-output off, multi-state 3, at priority 8")
+        // Keep answering while BACpypes3 finishes (its reads after the writes).
+        for t in 0..80 {
+            @c { struct timespec ts = {0, 50000000}; nanosleep(&ts, 0); }
+        }
+    }
+
+    public static void Main(string[] args) {
+        let port: int = String.ToInt(Args_Get(2))
+        if (Args_Get(1) == "client") { Program.Client(port) } else { Program.Server(port) }
+    }
+}

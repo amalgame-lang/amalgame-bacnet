@@ -1,0 +1,955 @@
+// facade.am — public AM API for the amalgame-bacnet package.
+//
+// BACnet/IP for Amalgame (ASHRAE 135, UDP 47808), over the codecs of
+// bacnet-stack 1.7.0 (runtime/bacnet.c, an unchanged amalgamation ; see
+// NOTICE.md) : a client that finds devices, reads and writes their objects,
+// and lists them ; and a device meant as a simulator for tests and demos.
+// Linux, macOS / BSD and Windows (MinGW-w64).
+//
+// Client :
+//
+//   let h: int = BACnet.Connect("192.168.1.40", 47808, -1, 1000)   // device -1 : asked with Who-Is
+//   let n: int = BACnet.ReadMany(h, "0:1:85,2:3:85,3:1:85")        // type:instance:property, ...
+//   if (n < 0) { Console.WriteLine(BACnet.LastError(h)) }
+//   let t: float = BACnet.Value(h, 0)                              // analog-input 1, present-value
+//   if (BACnet.Status(h, 1) != 0) { Console.WriteLine(BACnet.ItemError(h, 1)) }
+//   BACnet.Write(h, 1, 2, 85, 21.5, "real", 8)                     // analog-output 2, priority 8
+//   BACnet.Write(h, 1, 2, 85, 0.0, "null", 8)                      // relinquish priority 8
+//   let objs: string = BACnet.Browse(h)                            // JSON : every object, its name and units
+//   BACnet.Close(h)
+//
+// Object types (ASHRAE 135) : 0 analog-input, 1 analog-output, 2 analog-
+// value, 3 binary-input, 4 binary-output, 5 binary-value, 8 device, 13
+// multi-state-input, 14 multi-state-output, 19 multi-state-value.
+// Properties : 85 present-value, 77 object-name, 117 units, 28 description.
+//
+// ReadMany asks ReadPropertyMultiple, as many items per request as fit,
+// and falls back to ReadProperty, item by item, for a device that does
+// not serve it. Values : REAL, Unsigned, Signed, ENUMERATED, BOOLEAN as a
+// number ; NULL and other types give a status. Write : the value as the
+// application type given ("real", "unsigned", "signed", "enumerated",
+// "boolean", "null" to relinquish), at a priority 1 to 16 (0 : none).
+//
+// Discover(localPort, broadcast, timeoutMs) : the devices answering a
+// global Who-Is sent to "address[:port]" (default 255.255.255.255:47808), as JSON. Devices answer I-Am by broadcast on 47808 :
+// localPort 47808 hears them all (if no other BACnet software holds the
+// port), 0 an ephemeral port (only the devices answering to the sender).
+//
+// Return codes : >= 0 ok, -1 timeout or I/O error, -2 refused by the
+// device (error, reject, abort), -3 malformed answer, -4 bad argument.
+// LastError(h) says why in words. One request at a time per handle ;
+// values of the last read live in the handle : one handle per thread.
+//
+// Simulator (one per process) :
+//
+//   BACnet.ServerStart("127.0.0.1", 47808, 1234, "Centrale CTA")
+//   BACnet.ServerAdd(0, 1, "Température soufflage", 62, 18.5)   // units 62 : degrees-celsius
+//   BACnet.ServerSet(0, 1, 19.0)
+//   let sp: float = BACnet.ServerGet(1, 2)                      // what a client wrote
+
+namespace Amalgame.BACnet
+
+import Amalgame.String
+
+@c {
+    #include <stdio.h>
+    #include <stdint.h>
+    #include <stdlib.h>
+    #include <string.h>
+    #include <pthread.h>
+    #include <time.h>
+    #include <math.h>
+    #include "bacnet.c"
+
+    /* === Portability : UDP over BSD sockets / Winsock ============
+     * Winsock is resolved at runtime from ws2_32.dll, as in
+     * amalgame-modbus : the manifest's libs are the same on every OS. */
+    #ifdef _WIN32
+    #  ifndef _WIN32_WINNT
+    #    define _WIN32_WINNT 0x0600
+    #  endif
+    #  include <winsock2.h>
+    #  include <ws2tcpip.h>
+    #  include <windows.h>
+    static struct {
+        int    (WSAAPI *WSAStartup)(WORD, LPWSADATA);
+        SOCKET (WSAAPI *socket)(int, int, int);
+        int    (WSAAPI *closesocket)(SOCKET);
+        int    (WSAAPI *setsockopt)(SOCKET, int, int, const char*, int);
+        int    (WSAAPI *bind)(SOCKET, const struct sockaddr*, int);
+        int    (WSAAPI *sendto)(SOCKET, const char*, int, int, const struct sockaddr*, int);
+        int    (WSAAPI *recvfrom)(SOCKET, char*, int, int, struct sockaddr*, int*);
+        int    (WSAAPI *inet_pton)(int, const char*, void*);
+        const char* (WSAAPI *inet_ntop)(int, const void*, char*, size_t);
+        int    (WSAAPI *WSAPoll)(LPWSAPOLLFD, ULONG, INT);
+    } _bn_ws;
+    static void _bn_net_init(void) {
+        static volatile LONG done = 0;
+        if (InterlockedCompareExchange(&done, 1, 0) != 0) return;
+        HMODULE m = LoadLibraryA("ws2_32.dll");
+        if (!m) return;
+        #define _BN_WS(name) *(FARPROC*) &_bn_ws.name = GetProcAddress(m, #name)
+        _BN_WS(WSAStartup); _BN_WS(socket); _BN_WS(closesocket); _BN_WS(setsockopt); _BN_WS(bind);
+        _BN_WS(sendto); _BN_WS(recvfrom); _BN_WS(inet_pton); _BN_WS(inet_ntop); _BN_WS(WSAPoll);
+        #undef _BN_WS
+        WSADATA wsa;
+        if (_bn_ws.WSAStartup) _bn_ws.WSAStartup(MAKEWORD(2, 2), &wsa);
+    }
+    static uint16_t _bn_htons(uint16_t v) { return (uint16_t) ((v << 8) | (v >> 8)); }
+    static int  _bn_udp(void) { _bn_net_init(); SOCKET s = _bn_ws.socket(AF_INET, SOCK_DGRAM, 0); return s == INVALID_SOCKET ? -1 : (int) s; }
+    static void _bn_close(int fd) { _bn_ws.closesocket((SOCKET) fd); }
+    static int  _bn_bind(int fd, struct sockaddr_in* a) {
+        int one = 1;
+        _bn_ws.setsockopt((SOCKET) fd, SOL_SOCKET, SO_REUSEADDR, (const char*) &one, sizeof(one));
+        _bn_ws.setsockopt((SOCKET) fd, SOL_SOCKET, SO_BROADCAST, (const char*) &one, sizeof(one));
+        return _bn_ws.bind((SOCKET) fd, (struct sockaddr*) a, sizeof(*a));
+    }
+    static int  _bn_sendto(int fd, const uint8_t* b, int n, struct sockaddr_in* a) { return _bn_ws.sendto((SOCKET) fd, (const char*) b, n, 0, (struct sockaddr*) a, sizeof(*a)); }
+    static int  _bn_recvfrom(int fd, uint8_t* b, int n, struct sockaddr_in* a) { int l = sizeof(*a); return _bn_ws.recvfrom((SOCKET) fd, (char*) b, n, 0, (struct sockaddr*) a, &l); }
+    static int  _bn_poll(int fd, int ms) { WSAPOLLFD p; p.fd = (SOCKET) fd; p.events = POLLRDNORM; p.revents = 0; return _bn_ws.WSAPoll(&p, 1, ms); }
+    static int  _bn_pton(const char* h, void* dst) { _bn_net_init(); return _bn_ws.inet_pton ? _bn_ws.inet_pton(AF_INET, h, dst) : 0; }
+    static void _bn_ntop(const void* src, char* dst, int n) { _bn_net_init(); if (_bn_ws.inet_ntop) _bn_ws.inet_ntop(AF_INET, src, dst, (size_t) n); else dst[0] = 0; }
+    static int64_t _bn_now_ms(void) { return (int64_t) GetTickCount64(); }
+    #else
+    #  include <unistd.h>
+    #  include <sys/socket.h>
+    #  include <netinet/in.h>
+    #  include <arpa/inet.h>
+    #  include <poll.h>
+    static uint16_t _bn_htons(uint16_t v) { return htons(v); }
+    static int  _bn_udp(void) { return socket(AF_INET, SOCK_DGRAM, 0); }
+    static void _bn_close(int fd) { close(fd); }
+    static int  _bn_bind(int fd, struct sockaddr_in* a) {
+        int one = 1;
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+        setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &one, sizeof(one));
+        return bind(fd, (struct sockaddr*) a, sizeof(*a));
+    }
+    static int  _bn_sendto(int fd, const uint8_t* b, int n, struct sockaddr_in* a) { return (int) sendto(fd, b, (size_t) n, 0, (struct sockaddr*) a, sizeof(*a)); }
+    static int  _bn_recvfrom(int fd, uint8_t* b, int n, struct sockaddr_in* a) { socklen_t l = sizeof(*a); return (int) recvfrom(fd, b, (size_t) n, 0, (struct sockaddr*) a, &l); }
+    static int  _bn_poll(int fd, int ms) { struct pollfd p; p.fd = fd; p.events = POLLIN; p.revents = 0; return poll(&p, 1, ms); }
+    static int  _bn_pton(const char* h, void* dst) { return inet_pton(AF_INET, h, dst); }
+    static void _bn_ntop(const void* src, char* dst, int n) { if (!inet_ntop(AF_INET, src, dst, (socklen_t) n)) dst[0] = 0; }
+    static int64_t _bn_now_ms(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (int64_t) ts.tv_sec * 1000 + ts.tv_nsec / 1000000; }
+    #endif
+    #include <gc.h>
+
+    static int _bn_addr(const char* host, int port, struct sockaddr_in* a) {
+        memset(a, 0, sizeof(*a));
+        a->sin_family = AF_INET;
+        a->sin_port = _bn_htons((uint16_t) port);
+        if (!host || !host[0] || strcmp(host, "localhost") == 0) host = "127.0.0.1";
+        return _bn_pton(host, &a->sin_addr) == 1;
+    }
+    static code_string _bn_text(const char* t) {
+        size_t n = strlen(t);
+        char* out = (char*) GC_MALLOC_ATOMIC(n + 1);
+        memcpy(out, t, n + 1);
+        return (code_string) out;
+    }
+
+    /* An NPDU (no routing) then the APDU, wrapped in a BVLC original
+     * unicast or broadcast. Returns the frame length. */
+    static int _bn_frame(uint8_t* out, int cap, const uint8_t* apdu, int alen, int expect_reply, int broadcast) {
+        uint8_t pdu[MAX_APDU + 64];
+        BACNET_NPDU_DATA nd;
+        BACNET_ADDRESS dest;
+        memset(&dest, 0, sizeof(dest));
+        if (broadcast) dest.net = 0;
+        npdu_encode_npdu_data(&nd, expect_reply ? true : false, MESSAGE_PRIORITY_NORMAL);
+        int n = npdu_encode_pdu(pdu, &dest, NULL, &nd);
+        if (n <= 0 || n + alen > (int) sizeof(pdu)) return 0;
+        memcpy(pdu + n, apdu, (size_t) alen);
+        return broadcast ? bvlc_encode_original_broadcast(out, (uint16_t) cap, pdu, (uint16_t) (n + alen))
+                         : bvlc_encode_original_unicast(out, (uint16_t) cap, pdu, (uint16_t) (n + alen));
+    }
+
+    /* The APDU of a received BACnet/IP frame (NULL when it is not one, or
+     * a network layer message). */
+    static const uint8_t* _bn_apdu(const uint8_t* b, int n, int* alen) {
+        uint8_t type = 0; uint16_t len = 0;
+        int h = bvlc_decode_header(b, (uint16_t) n, &type, &len);
+        if (h <= 0 || len != n) return 0;
+        if (type == BVLC_FORWARDED_NPDU) h += 6;
+        else if (type != BVLC_ORIGINAL_UNICAST_NPDU && type != BVLC_ORIGINAL_BROADCAST_NPDU) return 0;
+        if (h >= n) return 0;
+        BACNET_ADDRESS dst, src; BACNET_NPDU_DATA nd;
+        int off = bacnet_npdu_decode(b + h, (uint16_t) (n - h), &dst, &src, &nd);
+        if (off <= 0 || nd.network_layer_message || h + off >= n) return 0;
+        *alen = n - h - off;
+        return b + h + off;
+    }
+
+    /* === Client ================================================= */
+
+    #define BN_MAX_CONN  64
+    #define BN_MAX_ITEMS 500
+
+    typedef struct {
+        int             fd;
+        struct sockaddr_in to;
+        char            host[64];
+        int             port;
+        int64_t         device;      /* -1 : not known yet */
+        int             timeout_ms;
+        uint8_t         invoke;
+        int             rpm;         /* 1 served, 0 not served, -1 not known yet */
+        int             n;
+        double          val[BN_MAX_ITEMS];
+        int             st[BN_MAX_ITEMS];   /* 0 ok, else why (see _bn_item_text) */
+        char            ie[BN_MAX_ITEMS][72];
+        char            err[256];
+        pthread_mutex_t mu;
+    } bn_conn_t;
+
+    static bn_conn_t*      _bn_conns[BN_MAX_CONN];
+    static pthread_mutex_t _bn_conns_mu = PTHREAD_MUTEX_INITIALIZER;
+    static bn_conn_t* _bn_get(int64_t h) { return h >= 0 && h < BN_MAX_CONN ? _bn_conns[h] : 0; }
+
+    /* Waits for a frame from the device's address ; its APDU copied in apdu.
+     * Returns its length, 0 on timeout. */
+    static int _bn_wait(bn_conn_t* c, uint8_t* apdu, int cap, int64_t deadline, int any_sender, struct sockaddr_in* from) {
+        uint8_t b[1600];
+        for (;;) {
+            int left = (int) (deadline - _bn_now_ms());
+            if (left <= 0) return 0;
+            if (_bn_poll(c->fd, left) <= 0) continue;
+            struct sockaddr_in a;
+            int n = _bn_recvfrom(c->fd, b, sizeof(b), &a);
+            if (n <= 0) continue;
+            if (!any_sender && (a.sin_addr.s_addr != c->to.sin_addr.s_addr || a.sin_port != c->to.sin_port)) continue;
+            int alen = 0;
+            const uint8_t* p = _bn_apdu(b, n, &alen);
+            if (!p || alen > cap) continue;
+            memcpy(apdu, p, (size_t) alen);
+            if (from) *from = a;
+            return alen;
+        }
+    }
+
+    /* Who-Is to the device's address, unicast : its I-Am gives its instance. */
+    static int _bn_learn_device(bn_conn_t* c) {
+        uint8_t apdu[32], f[128], r[MAX_APDU];
+        int alen = whois_encode_apdu(apdu, -1, -1);
+        int fl = _bn_frame(f, sizeof(f), apdu, alen, 0, 0);
+        if (_bn_sendto(c->fd, f, fl, &c->to) != fl) { snprintf(c->err, sizeof(c->err), "cannot send to %s:%d", c->host, c->port); return 0; }
+        int64_t dl = _bn_now_ms() + c->timeout_ms;
+        for (;;) {
+            int n = _bn_wait(c, r, sizeof(r), dl, 0, 0);
+            if (n == 0) { snprintf(c->err, sizeof(c->err), "no I-Am from %s:%d within %d ms (no BACnet device there ?)", c->host, c->port, c->timeout_ms); return 0; }
+            if (n > 2 && r[0] == PDU_TYPE_UNCONFIRMED_SERVICE_REQUEST && r[1] == SERVICE_UNCONFIRMED_I_AM) {
+                uint32_t dev = 0; unsigned max = 0; int seg = 0; uint16_t ven = 0;
+                if (iam_decode_service_request(r + 2, &dev, &max, &seg, &ven) > 0) { c->device = dev; return 1; }
+            }
+        }
+    }
+
+    static const char* _bn_name(const char* s, const char* dflt) { return s && s[0] ? s : dflt; }
+
+    /* A confirmed request (apdu, alen ; its invoke id at apdu[2]) and its
+     * answer in r. Returns its length, or -1 timeout, -2 refused (c->err). */
+    static int _bn_request(bn_conn_t* c, uint8_t* apdu, int alen, uint8_t* r, int cap) {
+        if (c->device < 0 && !_bn_learn_device(c)) return -1;
+        uint8_t f[MAX_APDU + 80];
+        int fl = _bn_frame(f, sizeof(f), apdu, alen, 1, 0);
+        if (fl <= 0) { snprintf(c->err, sizeof(c->err), "request too long"); return -4; }
+        for (int attempt = 0; attempt < 2; attempt++) {
+            if (_bn_sendto(c->fd, f, fl, &c->to) != fl) { snprintf(c->err, sizeof(c->err), "cannot send to %s:%d", c->host, c->port); return -1; }
+            int64_t dl = _bn_now_ms() + c->timeout_ms;
+            for (;;) {
+                int n = _bn_wait(c, r, cap, dl, 0, 0);
+                if (n == 0) break;
+                if (n < 3) continue;
+                int type = r[0] & 0xF0;
+                if (r[1] != apdu[2]) continue;            /* another request's answer */
+                if (type == PDU_TYPE_COMPLEX_ACK || type == PDU_TYPE_SIMPLE_ACK) {
+                    if (type == PDU_TYPE_COMPLEX_ACK && (r[0] & 0x08)) { snprintf(c->err, sizeof(c->err), "segmented answer (not supported) : ask fewer items"); return -2; }
+                    return n;
+                }
+                if (type == PDU_TYPE_ERROR) {
+                    uint8_t inv = 0; BACNET_CONFIRMED_SERVICE sv; BACNET_ERROR_CLASS ec = 0; BACNET_ERROR_CODE ecode = 0;
+                    bacerror_decode_service_request(r + 1, (unsigned) (n - 1), &inv, &sv, &ec, &ecode);
+                    snprintf(c->err, sizeof(c->err), "error %s : %s", _bn_name(bactext_error_class_name(ec), "?"), _bn_name(bactext_error_code_name(ecode), "?"));
+                    return -2;
+                }
+                if (type == PDU_TYPE_REJECT) { snprintf(c->err, sizeof(c->err), "rejected : %s", _bn_name(bactext_reject_reason_name(r[2]), "?")); return -2; }
+                if (type == PDU_TYPE_ABORT) { snprintf(c->err, sizeof(c->err), "aborted : %s", _bn_name(bactext_abort_reason_name(r[2]), "?")); return -2; }
+            }
+        }
+        snprintf(c->err, sizeof(c->err), "no answer from device %lld (%s:%d) within %d ms", (long long) c->device, c->host, c->port, c->timeout_ms);
+        return -1;
+    }
+
+    static int64_t _bn_open(const char* host, int64_t port, int64_t device, int64_t timeout_ms) {
+        struct sockaddr_in to, me;
+        if (!_bn_addr(host, (int) port, &to) || port <= 0 || port > 65535 || device > 4194303) return -1;
+        int fd = _bn_udp();
+        if (fd < 0) return -1;
+        _bn_addr("0.0.0.0", 0, &me);
+        if (_bn_bind(fd, &me) != 0) { _bn_close(fd); return -1; }
+        bn_conn_t* c = (bn_conn_t*) calloc(1, sizeof(bn_conn_t));
+        if (!c) { _bn_close(fd); return -1; }
+        c->fd = fd; c->to = to; c->port = (int) port;
+        snprintf(c->host, sizeof(c->host), "%s", host && host[0] ? host : "127.0.0.1");
+        c->device = device < 0 ? -1 : device;
+        c->timeout_ms = timeout_ms > 0 ? (int) timeout_ms : 1000;
+        c->rpm = -1;
+        c->invoke = (uint8_t) (_bn_now_ms() & 0xFF);
+        pthread_mutex_init(&c->mu, NULL);
+        int64_t h = -1;
+        pthread_mutex_lock(&_bn_conns_mu);
+        for (int i = 0; i < BN_MAX_CONN; i++) if (!_bn_conns[i]) { _bn_conns[i] = c; h = i; break; }
+        pthread_mutex_unlock(&_bn_conns_mu);
+        if (h < 0) { pthread_mutex_destroy(&c->mu); _bn_close(fd); free(c); }
+        return h;
+    }
+
+    static void _bn_close_handle(int64_t h) {
+        pthread_mutex_lock(&_bn_conns_mu);
+        bn_conn_t* c = _bn_get(h);
+        if (c) _bn_conns[h] = 0;
+        pthread_mutex_unlock(&_bn_conns_mu);
+        if (!c) return;
+        pthread_mutex_lock(&c->mu);
+        _bn_close(c->fd);
+        pthread_mutex_unlock(&c->mu);
+        pthread_mutex_destroy(&c->mu);
+        free(c);
+    }
+
+    /* An application value as a number : 1 ok, 0 not a number. */
+    static int _bn_number(const BACNET_APPLICATION_DATA_VALUE* v, double* out) {
+        switch (v->tag) {
+            case BACNET_APPLICATION_TAG_REAL: *out = v->type.Real; return 1;
+            case BACNET_APPLICATION_TAG_UNSIGNED_INT: *out = (double) v->type.Unsigned_Int; return 1;
+            case BACNET_APPLICATION_TAG_SIGNED_INT: *out = v->type.Signed_Int; return 1;
+            case BACNET_APPLICATION_TAG_ENUMERATED: *out = v->type.Enumerated; return 1;
+            case BACNET_APPLICATION_TAG_BOOLEAN: *out = v->type.Boolean ? 1 : 0; return 1;
+        }
+        return 0;
+    }
+
+    /* The items of a spec "type:instance[:property],..." */
+    typedef struct { int type; uint32_t inst; int prop; } bn_item_t;
+    static int _bn_parse(const char* s, bn_item_t* it, int cap) {
+        int n = 0;
+        while (s && *s) {
+            long t = -1, i = -1, p = PROP_PRESENT_VALUE;
+            char* e;
+            t = strtol(s, &e, 10); if (e == s || *e != ':') return -1; s = e + 1;
+            i = strtol(s, &e, 10); if (e == s) return -1; s = e;
+            if (*s == ':') { s++; p = strtol(s, &e, 10); if (e == s) return -1; s = e; }
+            if (t < 0 || t > 1023 || i < 0 || i > 4194303 || p < 0 || n >= cap) return -1;
+            it[n].type = (int) t; it[n].inst = (uint32_t) i; it[n].prop = (int) p; n++;
+            if (*s == ',') s++; else if (*s) return -1;
+        }
+        return n;
+    }
+
+    static void _bn_set_item_error(bn_conn_t* c, int i, int st, const char* why) {
+        c->st[i] = st; c->val[i] = 0;
+        snprintf(c->ie[i], sizeof(c->ie[i]), "%s", why);
+    }
+
+    /* One item with ReadProperty. */
+    static int _bn_read_one(bn_conn_t* c, int i, const bn_item_t* it) {
+        uint8_t apdu[64], r[MAX_APDU];
+        BACNET_READ_PROPERTY_DATA rp; memset(&rp, 0, sizeof(rp));
+        rp.object_type = (BACNET_OBJECT_TYPE) it->type; rp.object_instance = it->inst;
+        rp.object_property = (BACNET_PROPERTY_ID) it->prop; rp.array_index = BACNET_ARRAY_ALL;
+        int alen = rp_encode_apdu(apdu, ++c->invoke, &rp);
+        int n = _bn_request(c, apdu, alen, r, sizeof(r));
+        if (n == -2) { _bn_set_item_error(c, i, 2, c->err); return 0; }
+        if (n < 0) return n;
+        BACNET_READ_PROPERTY_DATA ack; memset(&ack, 0, sizeof(ack));
+        if (n < 4 || rp_ack_decode_service_request(r + 3, n - 3, &ack) <= 0) { _bn_set_item_error(c, i, 3, "malformed answer"); return 0; }
+        BACNET_APPLICATION_DATA_VALUE v; memset(&v, 0, sizeof(v));
+        if (bacapp_decode_application_data(ack.application_data, (uint32_t) ack.application_data_len, &v) <= 0) { _bn_set_item_error(c, i, 3, "value not decoded"); return 0; }
+        double d = 0;
+        if (v.tag == BACNET_APPLICATION_TAG_NULL) { _bn_set_item_error(c, i, 4, "null"); return 0; }
+        if (!_bn_number(&v, &d)) { _bn_set_item_error(c, i, 5, "not a number"); return 0; }
+        c->val[i] = d; c->st[i] = 0; c->ie[i][0] = 0;
+        return 0;
+    }
+
+    /* Items [from, to) with one ReadPropertyMultiple. 0 ok (each item has
+     * its status), -9 the device does not serve it, < 0 transport errors. */
+    static int _bn_read_rpm(bn_conn_t* c, int from, int to, const bn_item_t* it) {
+        uint8_t apdu[MAX_APDU], r[MAX_APDU];
+        int alen = rpm_encode_apdu_init(apdu, ++c->invoke);
+        for (int i = from; i < to; i++) {
+            alen += rpm_encode_apdu_object_begin(apdu + alen, (BACNET_OBJECT_TYPE) it[i].type, it[i].inst);
+            alen += rpm_encode_apdu_object_property(apdu + alen, (BACNET_PROPERTY_ID) it[i].prop, BACNET_ARRAY_ALL);
+            alen += rpm_encode_apdu_object_end(apdu + alen);
+        }
+        int n = _bn_request(c, apdu, alen, r, sizeof(r));
+        if (n == -2 && c->rpm < 0 && (strstr(c->err, "rejected") || strstr(c->err, "unrecognized") || strstr(c->err, "service") || strstr(c->err, "aborted"))) return -9;
+        if (n < 0) return n;
+        if (n < 3 || (r[0] & 0xF0) != PDU_TYPE_COMPLEX_ACK) { snprintf(c->err, sizeof(c->err), "malformed answer"); return -3; }
+        const uint8_t* p = r + 3; int left = n - 3;
+        for (int i = from; i < to; i++) {
+            BACNET_OBJECT_TYPE ot; uint32_t oi; BACNET_PROPERTY_ID pid; BACNET_ARRAY_INDEX idx; int tl = 0;
+            int l = rpm_ack_decode_object_id(p, (unsigned) left, &ot, &oi);
+            if (l <= 0) { snprintf(c->err, sizeof(c->err), "malformed answer (object %d)", i - from); return -3; }
+            p += l; left -= l;
+            l = rpm_ack_decode_object_property(p, (unsigned) left, &pid, &idx);
+            if (l <= 0) { snprintf(c->err, sizeof(c->err), "malformed answer (property %d)", i - from); return -3; }
+            p += l; left -= l;
+            if (bacnet_is_opening_tag_number(p, (uint32_t) left, 4, &tl)) {
+                int dl = bacnet_enclosed_data_length(p, (size_t) left);
+                if (dl < 0) { snprintf(c->err, sizeof(c->err), "malformed answer (value)"); return -3; }
+                BACNET_APPLICATION_DATA_VALUE v; memset(&v, 0, sizeof(v)); double d = 0;
+                if (bacapp_decode_application_data(p + tl, (uint32_t) dl, &v) <= 0) _bn_set_item_error(c, i, 3, "value not decoded");
+                else if (v.tag == BACNET_APPLICATION_TAG_NULL) _bn_set_item_error(c, i, 4, "null");
+                else if (!_bn_number(&v, &d)) _bn_set_item_error(c, i, 5, "not a number");
+                else { c->val[i] = d; c->st[i] = 0; c->ie[i][0] = 0; }
+                p += tl + dl; left -= tl + dl;
+                if (!bacnet_is_closing_tag_number(p, (uint32_t) left, 4, &tl)) { snprintf(c->err, sizeof(c->err), "malformed answer (value end)"); return -3; }
+                p += tl; left -= tl;
+            } else if (bacnet_is_opening_tag_number(p, (uint32_t) left, 5, &tl)) {
+                p += tl; left -= tl;
+                uint32_t ec = 0, ecode = 0;
+                int a = bacnet_enumerated_application_decode(p, (uint32_t) left, &ec); if (a <= 0) return -3; p += a; left -= a;
+                a = bacnet_enumerated_application_decode(p, (uint32_t) left, &ecode); if (a <= 0) return -3; p += a; left -= a;
+                char why[72];
+                snprintf(why, sizeof(why), "%s : %s", _bn_name(bactext_error_class_name(ec), "?"), _bn_name(bactext_error_code_name(ecode), "?"));
+                _bn_set_item_error(c, i, 2, why);
+                if (!bacnet_is_closing_tag_number(p, (uint32_t) left, 5, &tl)) return -3;
+                p += tl; left -= tl;
+            } else { snprintf(c->err, sizeof(c->err), "malformed answer (no value, no error)"); return -3; }
+            if (!bacnet_is_closing_tag_number(p, (uint32_t) left, 1, &tl)) { snprintf(c->err, sizeof(c->err), "malformed answer (list end)"); return -3; }
+            p += tl; left -= tl;
+        }
+        return 0;
+    }
+
+    static int64_t _bn_read_many(int64_t h, const char* spec) {
+        bn_conn_t* c = _bn_get(h);
+        if (!c) return -4;
+        pthread_mutex_lock(&c->mu);
+        bn_item_t* it = (bn_item_t*) malloc(sizeof(bn_item_t) * BN_MAX_ITEMS);
+        int n = _bn_parse(spec, it, BN_MAX_ITEMS);
+        if (n <= 0) { snprintf(c->err, sizeof(c->err), "bad argument : \"type:instance[:property],...\", 1 to %d items", BN_MAX_ITEMS); free(it); pthread_mutex_unlock(&c->mu); return -4; }
+        int rc = 0;
+        if (c->rpm != 0) {
+            for (int i = 0; i < n && rc >= 0; i += 20) {
+                int to = i + 20 < n ? i + 20 : n;
+                int k = _bn_read_rpm(c, i, to, it);
+                if (k == -9) { c->rpm = 0; break; }
+                if (k < 0) rc = k; else c->rpm = 1;
+            }
+        }
+        if (c->rpm == 0 && rc == 0)
+            for (int i = 0; i < n && rc >= 0; i++) { int k = _bn_read_one(c, i, it + i); if (k < 0) rc = k; }
+        free(it);
+        if (rc < 0) { pthread_mutex_unlock(&c->mu); return rc; }
+        c->n = n;
+        c->err[0] = 0;
+        pthread_mutex_unlock(&c->mu);
+        return n;
+    }
+
+    static int64_t _bn_write(int64_t h, int64_t type, int64_t inst, int64_t prop, double value, const char* kind, int64_t prio) {
+        bn_conn_t* c = _bn_get(h);
+        if (!c) return -4;
+        pthread_mutex_lock(&c->mu);
+        BACNET_APPLICATION_DATA_VALUE v; memset(&v, 0, sizeof(v));
+        const char* k = kind ? kind : "";
+        if (!strcmp(k, "real")) { v.tag = BACNET_APPLICATION_TAG_REAL; v.type.Real = (float) value; }
+        else if (!strcmp(k, "unsigned")) { v.tag = BACNET_APPLICATION_TAG_UNSIGNED_INT; v.type.Unsigned_Int = (BACNET_UNSIGNED_INTEGER) (value < 0 ? 0 : value + 0.5); }
+        else if (!strcmp(k, "signed")) { v.tag = BACNET_APPLICATION_TAG_SIGNED_INT; v.type.Signed_Int = (int32_t) lround(value); }
+        else if (!strcmp(k, "enumerated")) { v.tag = BACNET_APPLICATION_TAG_ENUMERATED; v.type.Enumerated = (uint32_t) (value < 0 ? 0 : value + 0.5); }
+        else if (!strcmp(k, "boolean")) { v.tag = BACNET_APPLICATION_TAG_BOOLEAN; v.type.Boolean = value != 0; }
+        else if (!strcmp(k, "null")) { v.tag = BACNET_APPLICATION_TAG_NULL; }
+        else { snprintf(c->err, sizeof(c->err), "bad argument : kind real, unsigned, signed, enumerated, boolean or null"); pthread_mutex_unlock(&c->mu); return -4; }
+        if (type < 0 || type > 1023 || inst < 0 || inst > 4194303 || prop < 0 || prio < 0 || prio > 16) { snprintf(c->err, sizeof(c->err), "bad argument : priority 0 (none) to 16"); pthread_mutex_unlock(&c->mu); return -4; }
+        static BACNET_WRITE_PROPERTY_DATA wp;
+        memset(&wp, 0, sizeof(wp));
+        wp.object_type = (BACNET_OBJECT_TYPE) type; wp.object_instance = (uint32_t) inst;
+        wp.object_property = (BACNET_PROPERTY_ID) prop; wp.array_index = BACNET_ARRAY_ALL;
+        wp.priority = prio ? (uint8_t) prio : BACNET_NO_PRIORITY;
+        wp.application_data_len = bacapp_encode_application_data(wp.application_data, &v);
+        uint8_t apdu[MAX_APDU], r[MAX_APDU];
+        int alen = wp_encode_apdu(apdu, ++c->invoke, &wp);
+        int n = _bn_request(c, apdu, alen, r, sizeof(r));
+        if (n >= 0 && (r[0] & 0xF0) != PDU_TYPE_SIMPLE_ACK) { snprintf(c->err, sizeof(c->err), "malformed answer to the write"); n = -3; }
+        if (n >= 0) c->err[0] = 0;
+        pthread_mutex_unlock(&c->mu);
+        return n < 0 ? n : 1;
+    }
+
+    /* JSON string, escaped. */
+    static void _bn_json_str(char* out, size_t cap, const char* s) {
+        size_t o = 0;
+        if (o < cap) out[o++] = '"';
+        for (; *s && o + 7 < cap; s++) {
+            unsigned char ch = (unsigned char) *s;
+            if (ch == '"' || ch == '\\') { out[o++] = '\\'; out[o++] = (char) ch; }
+            else if (ch < 0x20) o += (size_t) snprintf(out + o, cap - o, "\\u%04x", ch);
+            else out[o++] = (char) ch;
+        }
+        if (o < cap) out[o++] = '"';
+        out[o < cap ? o : cap - 1] = 0;
+    }
+
+    /* One property, decoded into v (ReadProperty, array index idx). */
+    static int _bn_read_prop(bn_conn_t* c, int type, uint32_t inst, int prop, int64_t idx, BACNET_APPLICATION_DATA_VALUE* v) {
+        uint8_t apdu[64], r[MAX_APDU];
+        BACNET_READ_PROPERTY_DATA rp; memset(&rp, 0, sizeof(rp));
+        rp.object_type = (BACNET_OBJECT_TYPE) type; rp.object_instance = inst;
+        rp.object_property = (BACNET_PROPERTY_ID) prop; rp.array_index = idx < 0 ? BACNET_ARRAY_ALL : (BACNET_ARRAY_INDEX) idx;
+        int alen = rp_encode_apdu(apdu, ++c->invoke, &rp);
+        int n = _bn_request(c, apdu, alen, r, sizeof(r));
+        if (n < 0) return n;
+        BACNET_READ_PROPERTY_DATA ack; memset(&ack, 0, sizeof(ack));
+        if (n < 4 || rp_ack_decode_service_request(r + 3, n - 3, &ack) <= 0) { snprintf(c->err, sizeof(c->err), "malformed answer"); return -3; }
+        memset(v, 0, sizeof(*v));
+        if (bacapp_decode_application_data(ack.application_data, (uint32_t) ack.application_data_len, v) <= 0) { snprintf(c->err, sizeof(c->err), "value not decoded"); return -3; }
+        return 1;
+    }
+
+    /* Every object of the device (its object-list, read element by element)
+     * with its name, its units when it has some, its present value. JSON :
+     * {"device":n,"objects":[{"type":t,"instance":i,"name":"…","units":u,"value":v}]}. */
+    static code_string _bn_browse(int64_t h) {
+        bn_conn_t* c = _bn_get(h);
+        if (!c) return _bn_text("");
+        pthread_mutex_lock(&c->mu);
+        if (c->device < 0 && !_bn_learn_device(c)) { pthread_mutex_unlock(&c->mu); return _bn_text(""); }
+        BACNET_APPLICATION_DATA_VALUE v;
+        if (_bn_read_prop(c, OBJECT_DEVICE, (uint32_t) c->device, PROP_OBJECT_LIST, 0, &v) < 0 || v.tag != BACNET_APPLICATION_TAG_UNSIGNED_INT) {
+            if (!c->err[0]) snprintf(c->err, sizeof(c->err), "object-list not read");
+            pthread_mutex_unlock(&c->mu); return _bn_text("");
+        }
+        int count = (int) v.type.Unsigned_Int;
+        size_t cap = 512 + (size_t) count * 320, o = 0;
+        char* out = (char*) GC_MALLOC_ATOMIC(cap);
+        o += (size_t) snprintf(out + o, cap - o, "{\"device\":%lld,\"objects\":[", (long long) c->device);
+        int first = 1;
+        for (int k = 1; k <= count && k <= 2000; k++) {
+            if (_bn_read_prop(c, OBJECT_DEVICE, (uint32_t) c->device, PROP_OBJECT_LIST, k, &v) < 0 || v.tag != BACNET_APPLICATION_TAG_OBJECT_ID) continue;
+            int t = (int) v.type.Object_Id.type; uint32_t inst = v.type.Object_Id.instance;
+            if (t == OBJECT_DEVICE) continue;
+            char name[200] = "", js[420];
+            if (_bn_read_prop(c, t, inst, PROP_OBJECT_NAME, -1, &v) > 0 && v.tag == BACNET_APPLICATION_TAG_CHARACTER_STRING)
+                characterstring_ansi_copy(name, sizeof(name), &v.type.Character_String);
+            _bn_json_str(js, sizeof(js), name);
+            long units = -1;
+            if ((t <= 2) && _bn_read_prop(c, t, inst, PROP_UNITS, -1, &v) > 0 && v.tag == BACNET_APPLICATION_TAG_ENUMERATED) units = (long) v.type.Enumerated;
+            double d = 0; int has = 0;
+            if (_bn_read_prop(c, t, inst, PROP_PRESENT_VALUE, -1, &v) > 0) has = _bn_number(&v, &d);
+            char val[40]; if (has && isfinite(d)) snprintf(val, sizeof(val), "%.9g", d); else snprintf(val, sizeof(val), "null");
+            if (o + 600 > cap) break;
+            o += (size_t) snprintf(out + o, cap - o, "%s{\"type\":%d,\"instance\":%u,\"name\":%s,\"units\":%ld,\"value\":%s}", first ? "" : ",", t, inst, js, units, val);
+            first = 0;
+        }
+        snprintf(out + o, cap - o, "]}");
+        c->err[0] = 0;
+        pthread_mutex_unlock(&c->mu);
+        return (code_string) out;
+    }
+
+    /* The devices answering a global Who-Is : JSON [{"device","address","port","max_apdu","vendor"}]. */
+    static code_string _bn_discover(int64_t lport, const char* bcast, int64_t timeout_ms) {
+        struct sockaddr_in me, to;
+        int fd = _bn_udp();
+        if (fd < 0) return _bn_text("[]");
+        _bn_addr("0.0.0.0", (int) lport, &me);
+        if (_bn_bind(fd, &me) != 0) { _bn_addr("0.0.0.0", 0, &me); _bn_bind(fd, &me); }
+        /* "address[:port]" : the broadcast address of the network (default
+         * 255.255.255.255), the BACnet port (default 47808). */
+        char ba[64]; int bport = 47808;
+        snprintf(ba, sizeof(ba), "%s", bcast && bcast[0] ? bcast : "255.255.255.255");
+        char* colon = strchr(ba, ':');
+        if (colon) { *colon = 0; bport = atoi(colon + 1); }
+        if (!_bn_addr(ba, bport, &to) || bport <= 0 || bport > 65535) { _bn_close(fd); return _bn_text("[]"); }
+        uint8_t apdu[32], f[128];
+        int alen = whois_encode_apdu(apdu, -1, -1);
+        int fl = _bn_frame(f, sizeof(f), apdu, alen, 0, 1);
+        _bn_sendto(fd, f, fl, &to);
+        bn_conn_t tmp; memset(&tmp, 0, sizeof(tmp)); tmp.fd = fd;
+        size_t cap = 16384, o = 0;
+        char* out = (char*) GC_MALLOC_ATOMIC(cap);
+        o += (size_t) snprintf(out, cap, "[");
+        int64_t dl = _bn_now_ms() + (timeout_ms > 0 ? timeout_ms : 2000);
+        uint8_t r[MAX_APDU]; int first = 1;
+        for (;;) {
+            struct sockaddr_in from;
+            int n = _bn_wait(&tmp, r, sizeof(r), dl, 1, &from);
+            if (n == 0) break;
+            if (n > 2 && r[0] == PDU_TYPE_UNCONFIRMED_SERVICE_REQUEST && r[1] == SERVICE_UNCONFIRMED_I_AM && o + 200 < cap) {
+                uint32_t dev = 0; unsigned max = 0; int seg = 0; uint16_t ven = 0;
+                if (iam_decode_service_request(r + 2, &dev, &max, &seg, &ven) <= 0) continue;
+                char ip[32]; _bn_ntop(&from.sin_addr, ip, sizeof(ip));
+                o += (size_t) snprintf(out + o, cap - o, "%s{\"device\":%u,\"address\":\"%s\",\"port\":%d,\"max_apdu\":%u,\"vendor\":%u}",
+                    first ? "" : ",", dev, ip, (int) _bn_htons(from.sin_port), max, ven);
+                first = 0;
+            }
+        }
+        snprintf(out + o, cap - o, "]");
+        _bn_close(fd);
+        return (code_string) out;
+    }
+
+    /* === Server (device simulator, one per process) =============== */
+
+    #define BNS_MAX 256
+    typedef struct {
+        int type; uint32_t inst; char name[64]; int units;
+        double prio[16]; uint8_t set[16]; double relinquish;
+    } bns_obj_t;
+    static bns_obj_t       _bns[BNS_MAX];
+    static int             _bns_n = 0;
+    static uint32_t        _bns_device = 0;
+    static char            _bns_name[64];
+    static int             _bns_fd = -1;
+    static pthread_mutex_t _bns_mu = PTHREAD_MUTEX_INITIALIZER;
+    static int64_t         _bns_requests = 0;
+    static char            _bns_err[200];
+
+    static bns_obj_t* _bns_find(int type, uint32_t inst) {
+        for (int i = 0; i < _bns_n; i++) if (_bns[i].type == type && _bns[i].inst == inst) return &_bns[i];
+        return 0;
+    }
+    static double _bns_pv(const bns_obj_t* o) {
+        for (int p = 0; p < 16; p++) if (o->set[p]) return o->prio[p];
+        return o->relinquish;
+    }
+    static int _bns_writable(int t) { return t == OBJECT_ANALOG_OUTPUT || t == OBJECT_ANALOG_VALUE || t == OBJECT_BINARY_OUTPUT || t == OBJECT_BINARY_VALUE || t == OBJECT_MULTI_STATE_OUTPUT || t == OBJECT_MULTI_STATE_VALUE; }
+    static int _bns_analog(int t) { return t == OBJECT_ANALOG_INPUT || t == OBJECT_ANALOG_OUTPUT || t == OBJECT_ANALOG_VALUE; }
+    static int _bns_binary(int t) { return t == OBJECT_BINARY_INPUT || t == OBJECT_BINARY_OUTPUT || t == OBJECT_BINARY_VALUE; }
+
+    /* A property's value, application encoded into out ; 0 and the error
+     * class / code when there is none. */
+    static int _bns_prop(int type, uint32_t inst, int prop, BACNET_ARRAY_INDEX idx, uint8_t* out, BACNET_ERROR_CLASS* ec, BACNET_ERROR_CODE* ecode) {
+        BACNET_CHARACTER_STRING cs;
+        if (type == OBJECT_DEVICE) {
+            if (inst != _bns_device) { *ec = ERROR_CLASS_OBJECT; *ecode = ERROR_CODE_UNKNOWN_OBJECT; return 0; }
+            switch (prop) {
+                case PROP_OBJECT_IDENTIFIER: return encode_application_object_id(out, OBJECT_DEVICE, _bns_device);
+                case PROP_OBJECT_NAME: characterstring_init_ansi(&cs, _bns_name); return encode_application_character_string(out, &cs);
+                case PROP_OBJECT_TYPE: return encode_application_enumerated(out, OBJECT_DEVICE);
+                case PROP_SYSTEM_STATUS: return encode_application_enumerated(out, STATUS_OPERATIONAL);
+                case PROP_VENDOR_IDENTIFIER: return encode_application_unsigned(out, 260);
+                case PROP_VENDOR_NAME: characterstring_init_ansi(&cs, "amalgame-bacnet"); return encode_application_character_string(out, &cs);
+                case PROP_MODEL_NAME: characterstring_init_ansi(&cs, "simulator"); return encode_application_character_string(out, &cs);
+                case PROP_PROTOCOL_VERSION: return encode_application_unsigned(out, 1);
+                case PROP_PROTOCOL_REVISION: return encode_application_unsigned(out, 14);
+                case PROP_MAX_APDU_LENGTH_ACCEPTED: return encode_application_unsigned(out, MAX_APDU);
+                case PROP_SEGMENTATION_SUPPORTED: return encode_application_enumerated(out, SEGMENTATION_NONE);
+                case PROP_OBJECT_LIST: {
+                    if (idx == 0) return encode_application_unsigned(out, (BACNET_UNSIGNED_INTEGER) (_bns_n + 1));
+                    if (idx == BACNET_ARRAY_ALL) {
+                        if (_bns_n + 1 > 200) { *ec = ERROR_CLASS_SERVICES; *ecode = ERROR_CODE_ABORT_SEGMENTATION_NOT_SUPPORTED; return 0; }
+                        int l = encode_application_object_id(out, OBJECT_DEVICE, _bns_device);
+                        for (int i = 0; i < _bns_n; i++) l += encode_application_object_id(out + l, (BACNET_OBJECT_TYPE) _bns[i].type, _bns[i].inst);
+                        return l;
+                    }
+                    if (idx == 1) return encode_application_object_id(out, OBJECT_DEVICE, _bns_device);
+                    if (idx >= 2 && (int) idx <= _bns_n + 1) return encode_application_object_id(out, (BACNET_OBJECT_TYPE) _bns[idx - 2].type, _bns[idx - 2].inst);
+                    *ec = ERROR_CLASS_PROPERTY; *ecode = ERROR_CODE_INVALID_ARRAY_INDEX; return 0;
+                }
+            }
+            *ec = ERROR_CLASS_PROPERTY; *ecode = ERROR_CODE_UNKNOWN_PROPERTY; return 0;
+        }
+        bns_obj_t* o = _bns_find(type, inst);
+        if (!o) { *ec = ERROR_CLASS_OBJECT; *ecode = ERROR_CODE_UNKNOWN_OBJECT; return 0; }
+        switch (prop) {
+            case PROP_OBJECT_IDENTIFIER: return encode_application_object_id(out, (BACNET_OBJECT_TYPE) type, inst);
+            case PROP_OBJECT_NAME: characterstring_init_ansi(&cs, o->name); return encode_application_character_string(out, &cs);
+            case PROP_OBJECT_TYPE: return encode_application_enumerated(out, (uint32_t) type);
+            case PROP_OUT_OF_SERVICE: return encode_application_boolean(out, false);
+            case PROP_EVENT_STATE: return encode_application_enumerated(out, EVENT_STATE_NORMAL);
+            case PROP_STATUS_FLAGS: { BACNET_BIT_STRING bs; bitstring_init(&bs); for (int b = 0; b < 4; b++) bitstring_set_bit(&bs, (uint8_t) b, false); return encode_application_bitstring(out, &bs); }
+            case PROP_PRESENT_VALUE: {
+                double v = _bns_pv(o);
+                if (_bns_analog(type)) return encode_application_real(out, (float) v);
+                if (_bns_binary(type)) return encode_application_enumerated(out, v != 0 ? 1 : 0);
+                return encode_application_unsigned(out, (BACNET_UNSIGNED_INTEGER) (v < 1 ? 1 : v));
+            }
+            case PROP_UNITS:
+                if (_bns_analog(type)) return encode_application_enumerated(out, (uint32_t) o->units);
+                break;
+            case PROP_RELINQUISH_DEFAULT:
+                if (_bns_writable(type)) {
+                    if (_bns_analog(type)) return encode_application_real(out, (float) o->relinquish);
+                    if (_bns_binary(type)) return encode_application_enumerated(out, o->relinquish != 0 ? 1 : 0);
+                    return encode_application_unsigned(out, (BACNET_UNSIGNED_INTEGER) o->relinquish);
+                }
+                break;
+        }
+        *ec = ERROR_CLASS_PROPERTY; *ecode = ERROR_CODE_UNKNOWN_PROPERTY; return 0;
+    }
+
+    /* The answer to one APDU from a client into out (an APDU) ; 0 : none. */
+    static int _bns_answer(const uint8_t* a, int n, uint8_t* out, int* bcast) {
+        *bcast = 0;
+        if (n >= 2 && a[0] == PDU_TYPE_UNCONFIRMED_SERVICE_REQUEST && a[1] == SERVICE_UNCONFIRMED_WHO_IS) {
+            int32_t lo = -1, hi = -1;
+            if (n > 2) whois_decode_service_request(a + 2, (unsigned) (n - 2), &lo, &hi);
+            if (lo >= 0 && hi >= 0 && (_bns_device < (uint32_t) lo || _bns_device > (uint32_t) hi)) return 0;
+            return iam_encode_apdu(out, _bns_device, MAX_APDU, SEGMENTATION_NONE, 260);
+        }
+        if (n < 4 || (a[0] & 0xF0) != PDU_TYPE_CONFIRMED_SERVICE_REQUEST || (a[0] & 0x08)) return 0;
+        uint8_t inv = a[2], svc = a[3];
+        const uint8_t* q = a + 4; unsigned ql = (unsigned) (n - 4);
+        BACNET_ERROR_CLASS ec = ERROR_CLASS_SERVICES; BACNET_ERROR_CODE ecode = ERROR_CODE_OTHER;
+        pthread_mutex_lock(&_bns_mu);
+        _bns_requests++;
+        int l = 0;
+        if (svc == SERVICE_CONFIRMED_READ_PROPERTY) {
+            BACNET_READ_PROPERTY_DATA rp; memset(&rp, 0, sizeof(rp));
+            if (rp_decode_service_request(q, ql, &rp) <= 0) { l = bacerror_encode_apdu(out, inv, SERVICE_CONFIRMED_READ_PROPERTY, ERROR_CLASS_SERVICES, ERROR_CODE_OTHER); }
+            else {
+                uint8_t v[MAX_APDU];
+                int vl = _bns_prop(rp.object_type, rp.object_instance, rp.object_property, rp.array_index, v, &ec, &ecode);
+                if (vl <= 0) l = bacerror_encode_apdu(out, inv, SERVICE_CONFIRMED_READ_PROPERTY, ec, ecode);
+                else {
+                    l = rp_ack_encode_apdu_init(out, inv, &rp);
+                    memcpy(out + l, v, (size_t) vl); l += vl;
+                    l += rp_ack_encode_apdu_object_property_end(out + l);
+                }
+            }
+        } else if (svc == SERVICE_CONFIRMED_READ_PROP_MULTIPLE) {
+            BACNET_RPM_DATA rd; memset(&rd, 0, sizeof(rd));
+            l = rpm_ack_encode_apdu_init(out, inv);
+            unsigned off = 0;
+            int bad = 0;
+            while (off < ql) {
+                int k = rpm_decode_object_id(q + off, ql - off, &rd);
+                if (k <= 0) { bad = 1; break; }
+                off += (unsigned) k;
+                l += rpm_ack_encode_apdu_object_begin(out + l, &rd);
+                for (;;) {
+                    int e = rpm_decode_object_end(q + off, ql - off);
+                    if (e > 0) { off += (unsigned) e; break; }
+                    k = rpm_decode_object_property(q + off, ql - off, &rd);
+                    if (k <= 0) { bad = 1; break; }
+                    off += (unsigned) k;
+                    l += rpm_ack_encode_apdu_object_property(out + l, rd.object_property, rd.array_index);
+                    uint8_t v[MAX_APDU];
+                    int vl = _bns_prop(rd.object_type, rd.object_instance, rd.object_property, rd.array_index, v, &ec, &ecode);
+                    if (vl > 0) l += rpm_ack_encode_apdu_object_property_value(out + l, v, (unsigned) vl);
+                    else l += rpm_ack_encode_apdu_object_property_error(out + l, ec, ecode);
+                    if (l > MAX_APDU - 64) { bad = 2; break; }
+                }
+                if (bad) break;
+                l += rpm_ack_encode_apdu_object_end(out + l);
+            }
+            if (bad == 1) l = bacerror_encode_apdu(out, inv, SERVICE_CONFIRMED_READ_PROP_MULTIPLE, ERROR_CLASS_SERVICES, ERROR_CODE_OTHER);
+            if (bad == 2) { out[0] = PDU_TYPE_ABORT | 1; out[1] = inv; out[2] = ABORT_REASON_SEGMENTATION_NOT_SUPPORTED; l = 3; }
+        } else if (svc == SERVICE_CONFIRMED_WRITE_PROPERTY) {
+            static BACNET_WRITE_PROPERTY_DATA wp; memset(&wp, 0, sizeof(wp));
+            BACNET_APPLICATION_DATA_VALUE v; memset(&v, 0, sizeof(v));
+            bns_obj_t* o = 0;
+            if (wp_decode_service_request(q, ql, &wp) <= 0) { ec = ERROR_CLASS_SERVICES; ecode = ERROR_CODE_OTHER; }
+            else if (!(o = _bns_find(wp.object_type, wp.object_instance))) { ec = ERROR_CLASS_OBJECT; ecode = ERROR_CODE_UNKNOWN_OBJECT; }
+            else if (wp.object_property != PROP_PRESENT_VALUE) { ec = ERROR_CLASS_PROPERTY; ecode = ERROR_CODE_WRITE_ACCESS_DENIED; }
+            else if (!_bns_writable(o->type)) { ec = ERROR_CLASS_PROPERTY; ecode = ERROR_CODE_WRITE_ACCESS_DENIED; }
+            else if (bacapp_decode_application_data(wp.application_data, (uint32_t) wp.application_data_len, &v) <= 0) { ec = ERROR_CLASS_PROPERTY; ecode = ERROR_CODE_INVALID_DATA_TYPE; }
+            else {
+                int p = (wp.priority >= 1 && wp.priority <= 16) ? wp.priority : 16;
+                double d = 0; int ok = 1;
+                if (v.tag == BACNET_APPLICATION_TAG_NULL) { o->set[p - 1] = 0; }
+                else if (_bns_analog(o->type) && v.tag == BACNET_APPLICATION_TAG_REAL) d = v.type.Real;
+                else if (_bns_binary(o->type) && v.tag == BACNET_APPLICATION_TAG_ENUMERATED && v.type.Enumerated <= 1) d = v.type.Enumerated;
+                else if (!_bns_analog(o->type) && !_bns_binary(o->type) && v.tag == BACNET_APPLICATION_TAG_UNSIGNED_INT && v.type.Unsigned_Int >= 1) d = (double) v.type.Unsigned_Int;
+                else ok = 0;
+                if (!ok) { ec = ERROR_CLASS_PROPERTY; ecode = _bns_binary(o->type) && v.tag == BACNET_APPLICATION_TAG_ENUMERATED ? ERROR_CODE_VALUE_OUT_OF_RANGE : ERROR_CODE_INVALID_DATA_TYPE; o = 0; }
+                else if (v.tag != BACNET_APPLICATION_TAG_NULL) { o->prio[p - 1] = d; o->set[p - 1] = 1; }
+                if (o) { out[0] = PDU_TYPE_SIMPLE_ACK; out[1] = inv; out[2] = SERVICE_CONFIRMED_WRITE_PROPERTY; l = 3; }
+            }
+            if (!l) l = bacerror_encode_apdu(out, inv, SERVICE_CONFIRMED_WRITE_PROPERTY, ec, ecode);
+        } else {
+            out[0] = PDU_TYPE_REJECT; out[1] = inv; out[2] = REJECT_REASON_UNRECOGNIZED_SERVICE; l = 3;
+        }
+        pthread_mutex_unlock(&_bns_mu);
+        return l;
+    }
+
+    static void* _bns_thread(void* arg) {
+        (void) arg;
+        uint8_t b[1600], ans[MAX_APDU + 16], f[MAX_APDU + 80];
+        for (;;) {
+            struct sockaddr_in from;
+            int n = _bn_recvfrom(_bns_fd, b, sizeof(b), &from);
+            if (n <= 0) continue;
+            int alen = 0;
+            const uint8_t* a = _bn_apdu(b, n, &alen);
+            if (!a) continue;
+            int bc = 0;
+            int l = _bns_answer(a, alen, ans, &bc);
+            if (l <= 0) continue;
+            int expect = 0;
+            int fl = _bn_frame(f, sizeof(f), ans, l, expect, 0);
+            if (fl > 0) _bn_sendto(_bns_fd, f, fl, &from);
+        }
+        return 0;
+    }
+
+    static int _bns_start(const char* host, int64_t port, int64_t device, const char* name) {
+        if (_bns_fd >= 0) { snprintf(_bns_err, sizeof(_bns_err), "already started"); return 0; }
+        struct sockaddr_in a;
+        if (!_bn_addr(host, (int) port, &a) || device < 0 || device > 4194302) { snprintf(_bns_err, sizeof(_bns_err), "host must be an IPv4 address, device 0 to 4194302"); return 0; }
+        int fd = _bn_udp();
+        if (fd < 0 || _bn_bind(fd, &a) != 0) { if (fd >= 0) _bn_close(fd); snprintf(_bns_err, sizeof(_bns_err), "cannot listen on %s:%lld (UDP)", host, (long long) port); return 0; }
+        _bns_fd = fd; _bns_device = (uint32_t) device;
+        snprintf(_bns_name, sizeof(_bns_name), "%s", name ? name : "device");
+        pthread_t th;
+        if (pthread_create(&th, NULL, _bns_thread, NULL) != 0) { _bn_close(fd); _bns_fd = -1; return 0; }
+        pthread_detach(th);
+        _bns_err[0] = 0;
+        return 1;
+    }
+}
+
+public class BACnet {
+
+    // ── Client ───────────────────────────────────────────────────
+
+    // A handle to a BACnet/IP device : its IPv4 address, UDP port (47808),
+    // device instance (-1 : asked with a unicast Who-Is on the first call),
+    // timeout of a request in ms (sent twice before giving up). -1 for a
+    // bad address or 64 handles open.
+    public static int Connect(host: string, port: int, device: int, timeoutMs: int) {
+        var h: int = -1
+        @c { h = _bn_open((const char*) host, port, device, timeoutMs); }
+        return h
+    }
+
+    public static void Close(h: int) {
+        @c { _bn_close_handle(h); }
+    }
+
+    // The device instance (asked now with Who-Is if not known) ; -1 when
+    // no device answers.
+    public static int Device(h: int) {
+        var d: int = -1
+        @c {
+            bn_conn_t* c = _bn_get(h);
+            if (c) { pthread_mutex_lock(&c->mu); if (c->device >= 0 || _bn_learn_device(c)) d = c->device; pthread_mutex_unlock(&c->mu); }
+        }
+        return d
+    }
+
+    public static string LastError(h: int) {
+        var s: string = ""
+        @c { bn_conn_t* c = _bn_get(h); if (c) { pthread_mutex_lock(&c->mu); s = _bn_text(c->err); pthread_mutex_unlock(&c->mu); } else s = _bn_text("no such handle"); }
+        return s
+    }
+
+    // Reads "type:instance[:property],..." (property 85 present-value by
+    // default) : the count of items (each with its Status), or < 0.
+    public static int ReadMany(h: int, spec: string) {
+        var n: int = 0
+        @c { n = _bn_read_many(h, (const char*) spec); }
+        return n
+    }
+
+    // Value of item i of the last ReadMany (0 when its status is not 0).
+    public static float Value(h: int, i: int) {
+        var v: float = 0.0
+        @c { bn_conn_t* c = _bn_get(h); if (c && i >= 0 && i < c->n) v = c->val[i]; }
+        return v
+    }
+
+    // Status of item i : 0 ok, 2 refused by the device (no such object or
+    // property), 3 malformed, 4 null, 5 not a number ; -1 out of range.
+    public static int Status(h: int, i: int) {
+        var s: int = -1
+        @c { bn_conn_t* c = _bn_get(h); if (c && i >= 0 && i < c->n) s = c->st[i]; }
+        return s
+    }
+
+    // Why item i has no value, in words ("" when it has one).
+    public static string ItemError(h: int, i: int) {
+        var s: string = ""
+        @c { bn_conn_t* c = _bn_get(h); if (c && i >= 0 && i < c->n) s = _bn_text(c->ie[i]); }
+        return s
+    }
+
+    // WriteProperty : value as kind ("real", "unsigned", "signed",
+    // "enumerated", "boolean", "null" to relinquish) at priority 1..16
+    // (0 : none). 1 ok, or < 0 (LastError : the device's error, in words).
+    public static int Write(h: int, type: int, instance: int, property: int, value: float, kind: string, priority: int) {
+        var n: int = 0
+        @c { n = _bn_write(h, type, instance, property, value, (const char*) kind, priority); }
+        return n
+    }
+
+    // Every object of the device, as JSON ({"device", "objects" : [{type,
+    // instance, name, units, value}]}) ; "" when the device does not answer.
+    public static string Browse(h: int) {
+        var s: string = ""
+        @c { s = _bn_browse(h); }
+        return s
+    }
+
+    // The devices answering a global Who-Is within timeoutMs, as JSON.
+    public static string Discover(localPort: int, broadcast: string, timeoutMs: int) {
+        var s: string = ""
+        @c { s = _bn_discover(localPort, (const char*) broadcast, timeoutMs); }
+        return s
+    }
+
+    // ── Server (device simulator, one per process) ────────────────
+    // A device object and up to 256 objects ; answers Who-Is, ReadProperty,
+    // ReadPropertyMultiple and WriteProperty (present-value of outputs and
+    // values, with the 16-level priority array and relinquish).
+
+    public static bool ServerStart(host: string, port: int, device: int, name: string) {
+        var ok: bool = false
+        @c { ok = _bns_start((const char*) host, port, device, (const char*) name) != 0; }
+        return ok
+    }
+
+    public static string ServerLastError() {
+        var s: string = ""
+        @c { s = _bn_text(_bns_err); }
+        return s
+    }
+
+    // An object : type, instance, name, units (analog : BACnet engineering
+    // units, 62 degrees-celsius, 98 percent…), present value.
+    public static bool ServerAdd(type: int, instance: int, name: string, units: int, value: float) {
+        var ok: bool = false
+        @c {
+            pthread_mutex_lock(&_bns_mu);
+            if (_bns_n < BNS_MAX && !_bns_find((int) type, (uint32_t) instance) && type >= 0 && type != OBJECT_DEVICE) {
+                bns_obj_t* o = &_bns[_bns_n++];
+                memset(o, 0, sizeof(*o));
+                o->type = (int) type; o->inst = (uint32_t) instance; o->units = (int) units; o->relinquish = value;
+                snprintf(o->name, sizeof(o->name), "%s", (const char*) name);
+                ok = true;
+            }
+            pthread_mutex_unlock(&_bns_mu);
+        }
+        return ok
+    }
+
+    // Sets what the device measures (an input) or its default (the value
+    // when no priority is set).
+    public static void ServerSet(type: int, instance: int, value: float) {
+        @c { pthread_mutex_lock(&_bns_mu); bns_obj_t* o = _bns_find((int) type, (uint32_t) instance); if (o) o->relinquish = value; pthread_mutex_unlock(&_bns_mu); }
+    }
+
+    // The present value : the highest priority set, else the default.
+    public static float ServerGet(type: int, instance: int) {
+        var v: float = 0.0
+        @c { pthread_mutex_lock(&_bns_mu); bns_obj_t* o = _bns_find((int) type, (uint32_t) instance); if (o) v = _bns_pv(o); pthread_mutex_unlock(&_bns_mu); }
+        return v
+    }
+
+    // The priority a value is held at (1..16), 0 : the default.
+    public static int ServerPriority(type: int, instance: int) {
+        var p: int = 0
+        @c { pthread_mutex_lock(&_bns_mu); bns_obj_t* o = _bns_find((int) type, (uint32_t) instance); if (o) for (int k = 0; k < 16; k++) if (o->set[k]) { p = k + 1; break; } pthread_mutex_unlock(&_bns_mu); }
+        return p
+    }
+
+    public static int ServerRequestCount() {
+        var n: int = 0
+        @c { pthread_mutex_lock(&_bns_mu); n = _bns_requests; pthread_mutex_unlock(&_bns_mu); }
+        return n
+    }
+}

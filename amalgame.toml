@@ -1,0 +1,48 @@
+# Package manifest — amalgame-bacnet
+#
+# BACnet/IP for Amalgame over the codecs of bacnet-stack 1.7.0 (vendored
+# amalgamation, GPL-2.0-or-later WITH GCC-exception-2.0, see NOTICE.md) :
+# a client (Who-Is / I-Am, ReadPropertyMultiple with a ReadProperty
+# fallback, WriteProperty with priority and relinquish, object list with
+# names and units) and a device simulator for tests and demos.
+#
+# Written for Kairos (SCADA) but has no Kairos dependency.
+
+[package]
+name              = "amalgame-bacnet"
+version           = "0.1.0"
+license           = "Apache-2.0 AND GPL-2.0-or-later WITH GCC-exception-2.0"
+description       = "BACnet/IP client (discovery, read many, write with priority, object list) and device simulator for Amalgame, over bacnet-stack — Linux, macOS, Windows."
+authors           = ["Bastien Mouget"]
+required-amalgame = ">=0.8.52"
+schema-version    = 1
+
+[stdlib]
+class     = "BACnet"
+header    = "runtime/Amalgame_BACnet.h"
+namespace = "Amalgame.BACnet"
+facade    = "facade.am"
+
+# pthread for the per-handle lock and the simulator thread, m for lround.
+# Winsock is loaded at runtime on Windows (see facade.am).
+libs      = ["pthread", "m"]
+
+[stdlib.functions]
+Connect           = { returns = "i64" }
+Close             = { returns = "void" }
+Device            = { returns = "i64" }
+LastError         = { returns = "code_string" }
+ReadMany          = { returns = "i64" }
+Value             = { returns = "double" }
+Status            = { returns = "i64" }
+ItemError         = { returns = "code_string" }
+Write             = { returns = "i64" }
+Browse            = { returns = "code_string" }
+Discover          = { returns = "code_string" }
+ServerStart       = { returns = "code_bool" }
+ServerLastError   = { returns = "code_string" }
+ServerAdd         = { returns = "code_bool" }
+ServerSet         = { returns = "void" }
+ServerGet         = { returns = "double" }
+ServerPriority    = { returns = "i64" }
+ServerRequestCount = { returns = "i64" }
